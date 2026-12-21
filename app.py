@@ -1,69 +1,115 @@
-import streamlit as st
+"""CineSuggest AI - Streamlit arayüzü.
+
+Çalıştırma:
+    streamlit run app.py
+"""
+
 import pandas as pd
-import os
+import streamlit as st
 
-# Sayfa Ayarları
-st.set_page_config(page_title="Film Öneri Sistemi", layout="wide")
+from recommender import MODELS, GenreModel, ItemCFModel, PopularityModel, load_interactions, load_movies
 
-@st.cache_data
-def get_processed_data():
-    # Hatalı os.path.join yapısını kaldırdık, doğrudan temizlenmiş tek ana dosyayı okuyoruz
-    file_path = r'C:/Users/efeor/Desktop/PROJECTS/CineSuggest AI/Data/merged_cleaned_movies.csv'
-    
-    if os.path.exists(file_path):
-        df = pd.read_csv(file_path)
-        return df
-    else:
-        # Eğer ilk kısım bir sebeple çalışmadıysa veya dosya yoksa ham dosyaları birleştiren yedek plan:
-        base_path = r'C:/Users/efeor/Desktop/PROJECTS/CineSuggest AI/Data/'
-        movie = pd.read_csv(os.path.join(base_path, 'movie.csv'))
-        tag = pd.read_csv(os.path.join(base_path, 'tag.csv'))
-        link = pd.read_csv(os.path.join(base_path, 'link.csv'))
-        genome_tags = pd.read_csv(os.path.join(base_path, 'genome_tags.csv'))
-        
-        merged_df = pd.merge(movie, link, on='movieId', how='inner')
-        merged_df = pd.merge(merged_df, tag, on='movieId', how='left')
-        merged_df = pd.merge(merged_df, genome_tags, on='tag', how='left')
-        
-        merged_df.drop_duplicates(inplace=True)
-        merged_df['tag'] = merged_df['tag'].fillna('no tag')
-        merged_df['tagId'] = merged_df['tagId'].fillna(-1).astype(int)
-        merged_df['title'] = merged_df['title'].str.strip()
-        return merged_df
+st.set_page_config(page_title="CineSuggest AI", page_icon="🎬", layout="wide")
 
-def get_recommendations(df, user_id, n=10):
-    user_data = df[df['userId'] == user_id]
-    if user_data.empty:
-        popular = df.groupby('title').size().sort_values(ascending=False).head(n)
-        return popular.index.tolist(), "Popüler Filmler (Yeni Kullanıcı)"
-    
-    top_genre = user_data['genres'].str.split('|').explode().mode()[0]
-    recommendations = df[df['genres'].str.contains(top_genre)]
-    recommendations = recommendations[~recommendations['movieId'].isin(user_data['movieId'])]
-    res = recommendations.groupby('title').size().sort_values(ascending=False).head(n)
-    return res.index.tolist(), f"Size Özel ({top_genre})"
+N_RECS = 10
+DEFAULT_USER = 1741
+
+
+@st.cache_data(show_spinner="Veri yükleniyor...")
+def get_data():
+    movies = load_movies()
+    data, source = load_interactions()
+    return movies, data, source
+
+
+@st.cache_resource(show_spinner="Modeller eğitiliyor...")
+def get_models():
+    movies, data, _ = get_data()
+    return {name: cls().fit(data, movies) for name, cls in MODELS.items()}
+
+
+def movie_table(movies: pd.DataFrame, movie_ids: list[int]) -> pd.DataFrame:
+    """movieId listesini sırası korunarak gösterilecek tabloya çevirir."""
+    table = movies.set_index("movieId").reindex(movie_ids).reset_index()
+    table["genres"] = table["genres"].str.replace("|", ", ", regex=False)
+    table["IMDb"] = "https://www.imdb.com/title/tt" + table["imdbId"].astype("Int64").astype(str).str.zfill(7) + "/"
+    table.index = range(1, len(table) + 1)
+    return table[["title", "genres", "IMDb"]]
+
+
+def show_table(table: pd.DataFrame):
+    st.dataframe(
+        table,
+        width="stretch",
+        column_config={
+            "title": "Film",
+            "genres": "Türler",
+            "IMDb": st.column_config.LinkColumn("IMDb", display_text="Aç"),
+        },
+    )
+
 
 def main():
-    st.title("🎬 Akıllı Film Öneri Sistemi")
-    
-    try:
-        df = get_processed_data()
-        
-        st.sidebar.header("Kullanıcı Girişi")
-        user_id = st.sidebar.number_input("User ID Giriniz:", min_value=1, value=1741)
-        
-        if st.sidebar.button("Önerileri Göster"):
-            rec_list, method = get_recommendations(df, user_id)
-            st.subheader(f"User {user_id} İçin Öneriler")
-            st.caption(f"Yöntem: {method}")
-            
-            cols = st.columns(2)
-            for i, movie in enumerate(rec_list):
-                with cols[i % 2]:
-                    st.success(f"**{i+1}.** {movie}")
-                    
-    except Exception as e:
-        st.error(f"Hata oluştu: {e}")
+    movies, data, source = get_data()
+    models = get_models()
+
+    st.title("🎬 CineSuggest AI")
+    st.caption(
+        f"MovieLens 20M · {data['userId'].nunique():,} kullanıcı · "
+        f"{data['movieId'].nunique():,} film · etkileşim kaynağı: {source}"
+    )
+
+    tab_user, tab_movie = st.tabs(["👤 Kullanıcıya Öneri", "🎞️ Benzer Filmler"])
+
+    # ------------------------------------------------------------------ Kullanıcı
+    with tab_user:
+        left, right = st.columns([1, 2])
+        with left:
+            user_id = int(st.number_input("User ID", min_value=1, value=DEFAULT_USER, step=1))
+            model_name = st.radio("Yöntem", list(MODELS.keys()))
+
+        model = models[model_name]
+        history = model.seen(user_id)
+
+        with left:
+            if not history:
+                st.warning(
+                    "Bu kullanıcının geçmişi yok (**cold start**). "
+                    "En popüler filmler gösteriliyor."
+                )
+            else:
+                st.metric("İzleme geçmişi", f"{len(history)} film")
+                profile = models[GenreModel.name].genre_profile(user_id).head(5)
+                st.write("**En sevdiği türler**")
+                st.bar_chart(profile.rename("Pay"), horizontal=True, height=200)
+
+        with right:
+            st.subheader(f"User {user_id} için öneriler")
+            if not history and not isinstance(model, PopularityModel):
+                recs = models[PopularityModel.name].recommend(user_id, N_RECS)
+            else:
+                recs = model.recommend(user_id, N_RECS)
+            show_table(movie_table(movies, recs))
+
+            if history:
+                with st.expander(f"İzleme geçmişini göster ({len(history)} film)"):
+                    show_table(movie_table(movies, sorted(history)))
+
+    # ------------------------------------------------------------------ Film
+    with tab_movie:
+        cf = models[ItemCFModel.name]
+        known = movies[movies["movieId"].isin(cf.item_ids)].sort_values("title")
+        default = known.index[known["title"].eq("Toy Story (1995)")]
+        choice = st.selectbox(
+            "Bir film seçin",
+            known.index,
+            index=int(known.index.get_loc(default[0])) if len(default) else 0,
+            format_func=lambda i: known.at[i, "title"],
+        )
+        similar = cf.similar_movies(int(known.at[choice, "movieId"]), N_RECS)
+        st.subheader(f"“{known.at[choice, 'title']}” izleyenler bunları da izledi")
+        show_table(movie_table(movies, similar))
+
 
 if __name__ == "__main__":
     main()
